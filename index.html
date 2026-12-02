@@ -65,7 +65,47 @@
       </section>
 
       <section class="step">
-        <h2><span class="step-n">4</span>Batch correction</h2>
+        <h2><span class="step-n">4</span>Normalize and impute</h2>
+        <label class="field">Normalization
+          <select id="n-method">
+            <option value="none" selected>None (use values as exported)</option>
+            <option value="median">Median centering of each sample</option>
+          </select>
+        </label>
+        <label class="field">Missing values
+          <select id="i-method">
+            <option value="none" selected>Leave missing (test observed values only)</option>
+            <option value="downshift">Down-shifted normal draws (Perseus)</option>
+            <option value="mindet">Low quantile of each sample (MinDet)</option>
+            <option value="knn">k-nearest neighbours (KNN)</option>
+          </select>
+        </label>
+        <div id="i-downshift" class="sub-fields" hidden>
+          <label class="field field-inline">Width (× sample SD)
+            <input type="number" id="i-width" value="0.3" min="0.05" max="1" step="0.05">
+          </label>
+          <label class="field field-inline">Down-shift (× sample SD)
+            <input type="number" id="i-shift" value="1.8" min="0" max="4" step="0.1">
+          </label>
+          <label class="field field-inline">Random seed
+            <input type="number" id="i-seed" value="1" min="1" step="1">
+          </label>
+        </div>
+        <div id="i-mindet" class="sub-fields" hidden>
+          <label class="field field-inline">Quantile of observed values
+            <input type="number" id="i-q" value="0.01" min="0" max="0.5" step="0.01">
+          </label>
+        </div>
+        <div id="i-knn" class="sub-fields" hidden>
+          <label class="field field-inline">Neighbours (k)
+            <input type="number" id="i-k" value="10" min="1" max="50" step="1">
+          </label>
+        </div>
+        <p id="i-hint" class="hint"></p>
+      </section>
+
+      <section class="step">
+        <h2><span class="step-n">5</span>Batch correction</h2>
         <label class="check"><input type="checkbox" id="b-enable"> Correct batch effects with ComBat</label>
         <div id="batch-fields" class="sub-fields" hidden>
           <p class="hint">Enter a batch label for every sample in the sample table, or load a CSV with <em>Sample</em> and <em>Batch</em> columns.</p>
@@ -75,15 +115,30 @@
           <p id="b-file-msg" class="hint" hidden></p>
           <label class="check"><input type="checkbox" id="b-protect" checked> Preserve differences between groups</label>
           <label class="check"><input type="checkbox" id="b-remask" checked> Keep originally missing values missing</label>
+          <p id="b-remask-note" class="hint" hidden>Imputation is on, so ComBat runs on the imputed values and they are kept.</p>
         </div>
       </section>
 
       <section class="step">
-        <h2><span class="step-n">5</span>Statistics</h2>
+        <h2><span class="step-n">6</span>Statistics</h2>
+        <label class="field">Test
+          <select id="s-test">
+            <option value="welch" selected>Welch's t-test (unequal variances)</option>
+            <option value="student">Student's t-test (equal variances)</option>
+            <option value="limma">Moderated t-test (limma, empirical Bayes)</option>
+          </select>
+        </label>
+        <label class="field">Multiple-testing correction
+          <select id="s-padj">
+            <option value="bh" selected>Benjamini–Hochberg FDR</option>
+            <option value="by">Benjamini–Yekutieli FDR (any dependence)</option>
+            <option value="bonferroni">Bonferroni (family-wise error)</option>
+          </select>
+        </label>
         <label class="field field-inline">Minimum values per group to test
           <input type="number" id="s-minper" value="2" min="2" step="1">
         </label>
-        <p class="hint">Every pair of groups is compared with Welch's t-test on log2 abundances, with Benjamini–Hochberg correction. Thresholds can be changed live in the results.</p>
+        <p id="s-hint" class="hint"></p>
       </section>
 
       <div class="run">
@@ -149,9 +204,14 @@
         <div class="plot-card">
           <div class="card-head">
             <h3>log2 abundance distribution</h3>
-            <label id="ov-corr-wrap" class="check" hidden><input type="checkbox" id="ov-corr" checked> Show batch-corrected values</label>
+            <label id="ov-corr-wrap" class="check" hidden><input type="checkbox" id="ov-corr" checked> <span id="ov-corr-label">Show processed values</span></label>
           </div>
           <div id="plot-dist" class="plot"></div>
+        </div>
+        <div id="ov-imp-card" class="plot-card" hidden>
+          <h3>Observed and imputed values</h3>
+          <p id="ov-imp-note" class="hint"></p>
+          <div id="plot-imputed" class="plot"></div>
         </div>
       </section>
 
@@ -235,6 +295,7 @@
                 <th scope="col" class="num"><button data-sort="lfc">log2 FC</button></th>
                 <th scope="col" class="num"><button data-sort="m1" id="th-m1">Mean A</button></th>
                 <th scope="col" class="num"><button data-sort="m2" id="th-m2">Mean B</button></th>
+                <th scope="col" class="num"><button data-sort="obs" title="Measured (not imputed) values in each group">Measured</button></th>
                 <th scope="col" class="num"><button data-sort="p">p</button></th>
                 <th scope="col" class="num"><button data-sort="adj">Adjusted p</button></th>
                 <th scope="col">Call</th>
@@ -259,7 +320,7 @@
   </div>
 
   <footer class="footer">
-    <p>Statistics follow the original Python pipeline: log2 transform, Welch's t-test, Benjamini–Hochberg FDR, median imputation for PCA and clustering, parametric ComBat. Results are for exploration; confirm key findings with your own statistical review.</p>
+    <p>By default, statistics follow the original Python pipeline: log2 transform, Welch's t-test, Benjamini–Hochberg FDR, median imputation for PCA and clustering, parametric ComBat. Optional: median normalization; down-shift, MinDet or KNN imputation; Student's or limma-style moderated t-tests; Benjamini–Yekutieli or Bonferroni correction. Results are for exploration; confirm key findings with your own statistical review.</p>
   </footer>
 </body>
 </html>
