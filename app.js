@@ -403,8 +403,61 @@
       protect: $('#b-protect').checked,
       remask: $('#b-remask').checked,
       minPer: Math.max(2, Math.round(+$('#s-minper').value || 2)),
+      norm: $('#n-method').value,
+      impute: $('#i-method').value,
+      width: clampNum(+$('#i-width').value, 0.05, 1, 0.3),
+      shift: clampNum(+$('#i-shift').value, 0, 4, 1.8),
+      seed: Math.max(1, Math.round(+$('#i-seed').value || 1)),
+      q: clampNum(+$('#i-q').value, 0, 0.5, 0.01),
+      k: Math.round(clampNum(+$('#i-k').value, 1, 50, 10)),
+      test: $('#s-test').value,
+      padj: $('#s-padj').value,
       quant: state.parsed.quant[state.parsed.quantIdx].label
     };
+  }
+  function clampNum(v, lo, hi, dflt) { return isNum(v) ? Math.min(hi, Math.max(lo, v)) : dflt; }
+
+  const NORM_NAMES = { none: 'none', median: 'median centering of each sample' };
+  const IMPUTE_NAMES = {
+    none: 'none (missing values left out of the tests)',
+    downshift: 'down-shifted normal draws (Perseus)',
+    mindet: 'low quantile of each sample (MinDet)',
+    knn: 'k-nearest neighbours (KNN)'
+  };
+  const TEST_NAMES = { welch: "Welch's t-test", student: "Student's t-test", limma: 'moderated t-test (limma-style empirical Bayes)' };
+  const PADJ_NAMES = { bh: 'Benjamini–Hochberg', by: 'Benjamini–Yekutieli', bonferroni: 'Bonferroni' };
+  const PADJ_SHORT = { bh: 'BH', by: 'BY', bonferroni: 'Bonferroni' };
+
+  function imputeDetail(S) {
+    if (S.impute === 'downshift') return `${IMPUTE_NAMES.downshift}, width ${S.width} SD, down-shift ${S.shift} SD, seed ${S.seed}`;
+    if (S.impute === 'mindet') return `${IMPUTE_NAMES.mindet}, quantile ${S.q}`;
+    if (S.impute === 'knn') return `${IMPUTE_NAMES.knn}, k = ${S.k}; proteins missing in over half of the samples get the sample mean`;
+    return IMPUTE_NAMES.none;
+  }
+
+  const IMPUTE_HINTS = {
+    none: 'Missing values are left out of the tests. Proteins with too few values in one group of a comparison are not tested.',
+    downshift: 'For values missing because they were below detection. Each sample’s gaps are filled with random draws from a narrow normal distribution shifted below its measured values. Results change slightly with the seed.',
+    mindet: 'For values missing because they were below detection. Each sample’s gaps are filled with one low value. A fully imputed group then has almost no spread, which can overstate significance; consider the down-shift method or the moderated t-test.',
+    knn: 'For values missing at random. Each gap is filled from the k proteins with the most similar profiles. Not suited to proteins absent from a whole group; proteins missing in over half of the samples get the sample mean.'
+  };
+  const TEST_HINTS = {
+    welch: 'Welch’s t-test does not assume the two groups have equal variance.',
+    student: 'Student’s t-test pools the variance of the two groups; slightly more power when their spreads are similar.',
+    limma: 'Borrows information across all proteins to stabilize each protein’s variance, as limma does. Recommended for few replicates. Each protein’s variance is pooled over all groups.'
+  };
+
+  function renderMethodHints() {
+    const m = $('#i-method').value;
+    ['downshift', 'mindet', 'knn'].forEach(k => { $(`#i-${k}`).hidden = m !== k; });
+    $('#i-hint').textContent = IMPUTE_HINTS[m] + (m === 'none' ? '' :
+      ' Imputed values are used in every test and plot. A protein is tested in a comparison only if it was measured in enough replicates (the detection filter) of at least one of the two groups.');
+    const imp = m !== 'none';
+    const rm = $('#b-remask');
+    rm.disabled = imp;
+    rm.closest('label').classList.toggle('is-disabled', imp);
+    $('#b-remask-note').hidden = !imp;
+    $('#s-hint').textContent = TEST_HINTS[$('#s-test').value] + ' Thresholds can be changed live in the results.';
   }
 
   function geneOf(r, c) {
@@ -484,28 +537,39 @@
     return { scores: pc.scores, explained: pc.explained, corr: Stats.corrRows(X), nProteins: keep.length };
   }
 
-  function differential(M, groups, groupIdx, minPer) {
+  /* M: matrix used for testing. measured: same shape, NaN where the value was not measured
+   * (before imputation). Returns { comps, prior } where prior is the limma variance prior. */
+  function differential(M, measured, groups, groupIdx, S) {
+    const minPer = S.minPer;
+    const imputed = S.impute !== 'none';
+    const lim = S.test === 'limma' ? Stats.limmaPrep(M, groupIdx) : null;
+    const nMeasured = (row, ix) => { let c = 0; for (const j of ix) if (isNum(row[j])) c++; return c; };
     const comps = [];
     for (let a = 0; a < groups.length; a++) {
       for (let b = a + 1; b < groups.length; b++) {
         const i1 = groupIdx[a], i2 = groupIdx[b];
         if (i1.length < minPer || i2.length < minPer) continue;
+        const need1 = Math.min(S.minRep, i1.length), need2 = Math.min(S.minRep, i2.length);
         const results = [];
         for (let p = 0; p < M.length; p++) {
           const row = M[p];
           const v1 = i1.map(j => row[j]).filter(isNum);
           const v2 = i2.map(j => row[j]).filter(isNum);
           if (v1.length < minPer || v2.length < minPer) continue;
-          const w = Stats.welch(v1, v2);
+          const o1 = nMeasured(measured[p], i1), o2 = nMeasured(measured[p], i2);
+          // With imputation, require a real detection in at least one of the two groups, so that
+          // a comparison is never decided by imputed values alone.
+          if (imputed && !((o1 > 0 && o1 >= need1) || (o2 > 0 && o2 >= need2))) continue;
+          const w = lim ? lim.test(p, a, b) : S.test === 'student' ? Stats.student(v1, v2) : Stats.welch(v1, v2);
           const m1 = Stats.mean(v1), m2 = Stats.mean(v2);
-          results.push({ i: p, n1: v1.length, n2: v2.length, m1, m2, lfc: m1 - m2, t: w.t, p: w.p, adj: NaN });
+          results.push({ i: p, n1: v1.length, n2: v2.length, o1, o2, m1, m2, lfc: m1 - m2, t: w.t, df: w.df, p: w.p, adj: NaN });
         }
-        const adj = Stats.bh(results.map(r => r.p));
+        const adj = Stats.adjust(results.map(r => r.p), S.padj);
         results.forEach((r, k) => { r.adj = adj[k]; });
         comps.push({ g1: groups[a], g2: groups[b], results, byProtein: new Map(results.map((r, k) => [r.i, k])) });
       }
     }
-    return comps;
+    return { comps, prior: lim ? { d0: lim.d0, s02: lim.s02 } : null };
   }
 
   async function runAnalysis() {
@@ -544,28 +608,51 @@
       counts.push([`Detected in ≥ ${S.minRep} replicates of a group`, kept.length]);
       if (kept.length < 3) throw new Error('Fewer than three proteins passed the filters. Loosen the filters or check the sample selection.');
 
+      const n = inc.length;
       const raw = kept.map(p => p.raw);
+
+      // Normalization (on measured values only); `measured` keeps NaN where nothing was measured
+      let measured = raw, normalized = null;
+      if (S.norm === 'median') {
+        setStatus('Normalizing samples…', true); await tick();
+        normalized = Stats.medianCenter(raw, n);
+        measured = normalized;
+      }
+
+      // Imputation
+      let imputed = null;
+      if (S.impute !== 'none') {
+        setStatus(S.impute === 'knn' ? 'Imputing missing values (KNN, this can take a moment)…' : 'Imputing missing values…', true); await tick();
+        imputed = S.impute === 'downshift' ? Stats.imputeDownshift(measured, n, S.width, S.shift, S.seed)
+          : S.impute === 'mindet' ? Stats.imputeMinDet(measured, n, S.q)
+          : Stats.imputeKNN(measured, n, S.k);
+      }
+      const pre = imputed || measured;   // matrix before batch correction
+
       let corrected = null;
       if (S.batch) {
         setStatus('Running ComBat batch correction…', true); await tick();
-        const Y = raw.map(row => { const med = Stats.median(row); return Float64Array.from(row, v => (isNum(v) ? v : med)); });
+        const Y = imputed
+          ? imputed.map(row => Float64Array.from(row))
+          : measured.map(row => { const med = Stats.median(row); return Float64Array.from(row, v => (isNum(v) ? v : med)); });
         corrected = Stats.combat(Y, inc.map(s => s.batch), S.protect ? inc.map(s => s.group) : null);
-        if (S.remask) corrected.forEach((row, i) => { for (let j = 0; j < row.length; j++) if (!isNum(raw[i][j])) row[j] = NaN; });
+        if (!imputed && S.remask) corrected.forEach((row, i) => { for (let j = 0; j < row.length; j++) if (!isNum(measured[i][j])) row[j] = NaN; });
       }
-      const M = corrected || raw;
+      const M = corrected || pre;
 
       setStatus('Computing PCA and correlations…', true); await tick();
-      const pca = computePCA(M, inc.length);
-      const pcaRaw = corrected ? computePCA(raw, inc.length) : null;
+      const pca = computePCA(M, n);
+      const pcaRaw = corrected ? computePCA(pre, n) : null;
 
       setStatus('Testing differential abundance…', true); await tick();
-      const comps = differential(M, groups, groupIdx, S.minPer);
+      const { comps, prior } = differential(M, measured, groups, groupIdx, S);
       if (!comps.length) throw new Error('No comparison had enough samples to test.');
+      const nImputed = imputed ? measured.reduce((c, row) => c + row.reduce((d, v) => d + (isNum(v) ? 0 : 1), 0), 0) : 0;
 
       state.res = {
         S, samples: inc, groups, groupIdx, counts,
         proteins: kept.map(p => ({ acc: p.acc, gene: p.gene, desc: p.desc })),
-        raw, corrected, M, pca, pcaRaw, comps, ranAt: new Date()
+        raw, normalized, measured, imputed, nImputed, corrected, M, pca, pcaRaw, comps, prior, ranAt: new Date()
       };
       state.sel = null;
       Object.assign(state.de, { comp: 0, swap: false, page: 0 });
@@ -588,7 +675,7 @@
     state.res = null;
     state.sel = null;
     $('#stale').hidden = true;
-    ['plot-missing', 'plot-dist', 'plot-pca', 'plot-scree', 'plot-corr', 'plot-heatmap', 'plot-volcano'].forEach(id => {
+    ['plot-missing', 'plot-dist', 'plot-imputed', 'plot-pca', 'plot-scree', 'plot-corr', 'plot-heatmap', 'plot-volcano'].forEach(id => {
       const el = document.getElementById(id);
       if (el && window.Plotly) Plotly.purge(el);
     });
@@ -630,11 +717,25 @@
     $('#pca-y').value = k > 1 ? '1' : '0';
     $('#pca-before-wrap').hidden = !R.pcaRaw;
     $('#pca-before').checked = false;
-    $('#ov-corr-wrap').hidden = !R.corrected;
+    const steps = processingSteps(R);
+    $('#ov-corr-wrap').hidden = !steps.length;
+    $('#ov-corr-label').textContent = `Show ${steps.join(', ')} values`;
+    $('#de-yaxis option[value="adj"]').textContent = `Adjusted p (${PADJ_SHORT[R.S.padj]})`;
 
     $('#de-comp').innerHTML = R.comps.map((c, i) => `<option value="${i}">${esc(c.g1)} vs ${esc(c.g2)}</option>`).join('');
     $('#de-comp').value = '0';
     $('#protein-list').innerHTML = R.proteins.map(p => `<option value="${esc(p.gene || p.acc)}">${esc(p.acc)}</option>`).join('');
+  }
+
+  /* true when value (protein i, sample j) was filled in by imputation */
+  const isImp = (R, i, j) => !!R.imputed && !isNum(R.measured[i][j]);
+
+  function processingSteps(R) {
+    const s = [];
+    if (R.normalized) s.push('normalized');
+    if (R.imputed) s.push('imputed');
+    if (R.corrected) s.push('batch-corrected');
+    return s;
   }
 
   /* ===================================================================
@@ -645,8 +746,12 @@
     const t = theme();
     $('#ov-counts').innerHTML = R.counts.map(([k, v]) => `<li><span>${esc(k)}</span><b>${v.toLocaleString()}</b></li>`).join('');
     const design = R.groups.map((g, i) => `${g} (${R.groupIdx[i].length})`).join(', ');
+    const total = R.proteins.length * R.samples.length;
     $('#ov-design').textContent = `${R.samples.length} samples in ${R.groups.length} groups: ${design}.` +
-      (R.corrected ? ' ComBat batch correction applied.' : '');
+      (R.normalized ? ' Samples median-centered.' : '') +
+      (R.imputed ? ` ${R.nImputed.toLocaleString()} of ${total.toLocaleString()} values (${(100 * R.nImputed / total).toFixed(1)}%) imputed by ${IMPUTE_NAMES[R.S.impute]}.` : '') +
+      (R.corrected ? ' ComBat batch correction applied.' : '') +
+      ` Tested with ${TEST_NAMES[R.S.test]}, ${PADJ_NAMES[R.S.padj]} correction.`;
 
     const names = R.samples.map(s => s.sample);
     const colors = R.samples.map(s => groupColor(s.group));
@@ -662,8 +767,8 @@
       bargap: 0.25
     }), cfg('missing_values_per_sample'));
 
-    const useCorr = R.corrected && $('#ov-corr').checked;
-    const mat = useCorr ? R.corrected : R.raw;
+    const useCorr = processingSteps(R).length > 0 && $('#ov-corr').checked;
+    const mat = useCorr ? R.M : R.raw;
     const traces = R.samples.map((s, j) => ({
       type: 'box', name: s.sample, y: mat.map(row => row[j]).filter(isNum),
       marker: { color: groupColor(s.group), size: 2 }, line: { width: 1.2 },
@@ -673,8 +778,28 @@
     Plotly.react('plot-dist', traces, baseLayout({
       margin: { t: 16, b: 70 },
       xaxis: { tickangle: -45, type: 'category' },
-      yaxis: { title: { text: useCorr ? 'log2 abundance (batch corrected)' : 'log2 abundance' } }
+      yaxis: { title: { text: useCorr ? `log2 abundance (${processingSteps(R).join(', ')})` : 'log2 abundance' } }
     }), cfg('abundance_distribution'));
+
+    // Where did the imputed values land relative to the measured ones?
+    $('#ov-imp-card').hidden = !R.imputed;
+    if (R.imputed) {
+      const obs = [], imp = [];
+      R.measured.forEach((row, i) => row.forEach((v, j) => { if (isNum(v)) obs.push(v); else imp.push(R.imputed[i][j]); }));
+      $('#ov-imp-note').textContent = `${imp.length.toLocaleString()} imputed and ${obs.length.toLocaleString()} measured values, before any batch correction. ` +
+        (R.S.impute === 'knn' ? 'KNN fills gaps with values typical of similar proteins, so imputed values overlap the measured range.'
+          : 'Imputed values should sit at the low end of the measured distribution.');
+      Plotly.react('plot-imputed', [
+        { type: 'histogram', x: obs, name: 'Measured', marker: { color: t.ns }, opacity: 0.75, nbinsx: 80 },
+        { type: 'histogram', x: imp, name: 'Imputed', marker: { color: t.accent }, opacity: 0.75, nbinsx: 80 }
+      ], baseLayout({
+        barmode: 'overlay', margin: { t: 40 },
+        xaxis: { title: { text: 'log2 abundance' } },
+        yaxis: { title: { text: 'Values' } }
+      }), cfg('measured_vs_imputed'));
+    } else if (window.Plotly) {
+      Plotly.purge('plot-imputed');
+    }
   }
 
   /* ===================================================================
@@ -692,7 +817,7 @@
     }
     const cx = +$('#pca-x').value, cy = +$('#pca-y').value;
     const batches = R.S.batch ? unique(R.samples.map(s => s.batch)) : null;
-    note.textContent = `${P.nProteins.toLocaleString()} proteins, median-imputed and standardized.` +
+    note.textContent = `${P.nProteins.toLocaleString()} proteins, ${R.imputed ? `imputed by ${IMPUTE_NAMES[R.S.impute]}` : 'median-imputed'} and standardized.` +
       (batches ? ' Marker shape shows the batch.' : '') +
       (before ? ' Showing values before batch correction.' : '');
 
@@ -834,7 +959,7 @@
         return [i, vals.length >= 2 ? Stats.variance(vals, 1) : -1];
       }).filter(d => d[1] >= 0).sort((a, b) => b[1] - a[1]);
       idx = v.slice(0, N).map(d => d[0]);
-      note.textContent = `The ${idx.length} proteins with the highest variance across samples, shown as row z-scores (missing values set to 0). Click a row to open the protein in the differential abundance view.`;
+      note.textContent = `The ${idx.length} proteins with the highest variance across samples, shown as row z-scores${R.imputed ? ' (including imputed values)' : ' (missing values set to 0)'}. Click a row to open the protein in the differential abundance view.`;
     } else {
       const { c, g1, g2, sign } = compView();
       const T = thresholds();
@@ -865,7 +990,7 @@
       hover: (i, j) => {
         const p = R.proteins[idx[i]];
         const v = R.M[idx[i]][j];
-        return `<b>${esc(p.gene || p.acc)}</b> ${esc(p.acc)}<br>${esc(samples[j].sample)} (${esc(samples[j].group)})<br>z = ${Z[i][j].toFixed(2)}<br>log2 = ${isNum(v) ? v.toFixed(2) : 'missing'}`;
+        return `<b>${esc(p.gene || p.acc)}</b> ${esc(p.acc)}<br>${esc(samples[j].sample)} (${esc(samples[j].group)})<br>z = ${Z[i][j].toFixed(2)}<br>log2 = ${isNum(v) ? v.toFixed(2) + (isImp(R, idx[i], j) ? ' (imputed)' : '') : 'missing'}`;
       },
       height: Math.max(520, 180 + idx.length * (idx.length > 120 ? 9 : 16)),
       fileName: 'protein_heatmap',
@@ -1007,11 +1132,13 @@
           <div><dt>Fold change</dt><dd>${fmt(Math.pow(2, lfc))}</dd></div>
           <div><dt>p</dt><dd>${fmtP(r.p)}</dd></div>
           <div><dt>Adjusted p</dt><dd>${fmtP(r.adj)}</dd></div>
-          <div><dt>Values in ${esc(g1)}</dt><dd>${sign > 0 ? r.n1 : r.n2}</dd></div>
-          <div><dt>Values in ${esc(g2)}</dt><dd>${sign > 0 ? r.n2 : r.n1}</dd></div>
+          <div><dt>Values in ${esc(g1)}</dt><dd>${nWithImp(sign > 0 ? r.n1 : r.n2, sign > 0 ? r.o1 : r.o2)}</dd></div>
+          <div><dt>Values in ${esc(g2)}</dt><dd>${nWithImp(sign > 0 ? r.n2 : r.n1, sign > 0 ? r.o2 : r.o1)}</dd></div>
         </dl>`;
     } else {
-      stats = `<p class="hint">Not tested in ${esc(g1)} vs ${esc(g2)}: fewer than ${R.S.minPer} values in one of the groups.</p>`;
+      stats = `<p class="hint">Not tested in ${esc(g1)} vs ${esc(g2)}: ` + (R.imputed
+        ? `measured in fewer than ${R.S.minRep} replicates of both groups.</p>`
+        : `fewer than ${R.S.minPer} values in one of the groups.</p>`);
     }
 
     const rows = R.comps.map((cc, ci) => {
@@ -1036,22 +1163,37 @@
 
     const t = theme();
     const vals = R.M[state.sel];
-    const traces = R.groups.map((g, gi) => {
+    const clear = 'rgba(0,0,0,0)';
+    const traces = [];
+    R.groups.forEach((g, gi) => {
+      const col = groupColor(g);
       const ix = R.groupIdx[gi].filter(j => isNum(vals[j]));
-      return {
-        type: 'box', name: g, y: ix.map(j => vals[j]), text: ix.map(j => R.samples[j].sample),
-        boxpoints: 'all', jitter: 0.35, pointpos: 0,
-        marker: { color: groupColor(g), size: 8, line: { width: 1, color: t.surface } },
-        line: { color: groupColor(g), width: 1.2 }, fillcolor: 'rgba(0,0,0,0)',
+      const obs = ix.filter(j => !isImp(R, state.sel, j)), imp = ix.filter(j => isImp(R, state.sel, j));
+      // box over all values, then measured (filled) and imputed (hollow) points on top
+      traces.push({ type: 'box', name: g, x: ix.map(() => g), y: ix.map(j => vals[j]), boxpoints: false, line: { color: col, width: 1.2 }, fillcolor: clear, hoverinfo: 'skip' });
+      const pts = (js, hollow) => ({
+        type: 'box', name: g, x: js.map(() => g), y: js.map(j => vals[j]),
+        text: js.map(j => R.samples[j].sample + (hollow ? ' (imputed)' : '')),
+        boxpoints: 'all', jitter: 0.35, pointpos: 0, hoveron: 'points',
+        line: { width: 0, color: clear }, fillcolor: clear,
+        marker: { color: hollow ? t.surface : col, size: 8, line: { width: hollow ? 1.8 : 1, color: hollow ? col : t.surface } },
         hovertemplate: '%{text}: %{y:.2f}<extra></extra>'
-      };
+      });
+      if (obs.length) traces.push(pts(obs, false));
+      if (imp.length) traces.push(pts(imp, true));
     });
+    const steps = processingSteps(R);
     Plotly.react('insp-plot', traces, baseLayout({
-      height: 260, showlegend: false,
+      height: 260, showlegend: false, boxmode: 'overlay',
       margin: { t: 8, b: 60, l: 48, r: 8 },
-      xaxis: { tickangle: -30 },
-      yaxis: { title: { text: R.corrected ? 'log2 (corrected)' : 'log2 abundance' } }
+      xaxis: { tickangle: -30, type: 'category' },
+      yaxis: { title: { text: steps.length ? `log2 (${steps.join(', ')})` : 'log2 abundance' } }
     }), cfg(`protein_${p.gene || p.acc}`));
+    if (R.imputed) el.insertAdjacentHTML('beforeend', '<p class="hint small">Hollow points are imputed values.</p>');
+  }
+
+  function nWithImp(n, o) {
+    return n === o ? String(n) : `${n} (${n - o} imputed)`;
   }
 
   const PAGE = 50;
@@ -1062,12 +1204,15 @@
     const q = state.de.filter.trim().toLowerCase();
     let rows = c.results.map(r => {
       const p = R.proteins[r.i];
-      return { r, p, lfc: sign * r.lfc, m1: sign > 0 ? r.m1 : r.m2, m2: sign > 0 ? r.m2 : r.m1, st: statusOf(r, T, sign) };
+      return {
+        r, p, lfc: sign * r.lfc, m1: sign > 0 ? r.m1 : r.m2, m2: sign > 0 ? r.m2 : r.m1,
+        o1: sign > 0 ? r.o1 : r.o2, o2: sign > 0 ? r.o2 : r.o1, st: statusOf(r, T, sign)
+      };
     });
     if (q) rows = rows.filter(o => o.p.gene.toLowerCase().includes(q) || o.p.acc.toLowerCase().includes(q) || o.p.desc.toLowerCase().includes(q));
     if (state.de.sigOnly) rows = rows.filter(o => o.st !== 0);
     const key = state.de.sortKey, dir = state.de.sortDir;
-    const val = o => ({ gene: o.p.gene || o.p.acc, acc: o.p.acc, lfc: o.lfc, m1: o.m1, m2: o.m2, p: o.r.p, adj: o.r.adj }[key]);
+    const val = o => ({ gene: o.p.gene || o.p.acc, acc: o.p.acc, lfc: o.lfc, m1: o.m1, m2: o.m2, obs: o.r.o1 + o.r.o2, p: o.r.p, adj: o.r.adj }[key]);
     rows.sort((a, b) => {
       const va = val(a), vb = val(b);
       if (typeof va === 'string') return dir * va.localeCompare(vb);
@@ -1099,10 +1244,11 @@
         <td class="num">${fmt(o.lfc)}</td>
         <td class="num">${fmt(o.m1)}</td>
         <td class="num">${fmt(o.m2)}</td>
+        <td class="num" title="Measured values in each group (not imputed)">${o.o1} / ${o.o2}</td>
         <td class="num">${fmtP(o.r.p)}</td>
         <td class="num">${fmtP(o.r.adj)}</td>
         <td><span class="call ${o.st > 0 ? 'call-up' : o.st < 0 ? 'call-down' : ''}">${o.st > 0 ? `Higher in ${esc(g1)}` : o.st < 0 ? `Higher in ${esc(g2)}` : 'Not significant'}</span></td>
-      </tr>`).join('') : '<tr><td colspan="8" class="muted">No proteins match this filter.</td></tr>';
+      </tr>`).join('') : '<tr><td colspan="9" class="muted">No proteins match this filter.</td></tr>';
 
     $('#de-pager').innerHTML = `
       <button class="btn btn-quiet" type="button" data-page="-1" ${state.de.page === 0 ? 'disabled' : ''}>Previous</button>
@@ -1158,11 +1304,13 @@
       const p = R.proteins[r.i];
       const lfc = sign * r.lfc;
       const st = statusOf(r, T, sign);
-      return [p.acc, p.gene, p.desc, g1, g2, swap ? r.n2 : r.n1, swap ? r.n1 : r.n2, swap ? r.m2 : r.m1, swap ? r.m1 : r.m2,
-        lfc, Math.pow(2, lfc), sign * r.t, r.p, r.adj, st !== 0, st > 0 ? 'Up' : st < 0 ? 'Down' : ''];
+      return [p.acc, p.gene, p.desc, g1, g2, swap ? r.n2 : r.n1, swap ? r.n1 : r.n2, swap ? r.o2 : r.o1, swap ? r.o1 : r.o2,
+        swap ? r.m2 : r.m1, swap ? r.m1 : r.m2,
+        lfc, Math.pow(2, lfc), sign * r.t, r.df, r.p, r.adj, st !== 0, st > 0 ? 'Up' : st < 0 ? 'Down' : ''];
     });
   }
-  const DE_HEAD = ['Protein_ID', 'Gene_Symbol', 'Description', 'Group1', 'Group2', 'N_Group1', 'N_Group2', 'Mean_Group1', 'Mean_Group2', 'Log2FC', 'FoldChange', 'T_Statistic', 'P_Value', 'Adjusted_P_Value', 'Significant', 'Regulation'];
+  const DE_HEAD = ['Protein_ID', 'Gene_Symbol', 'Description', 'Group1', 'Group2', 'N_Group1', 'N_Group2', 'N_Measured_Group1', 'N_Measured_Group2',
+    'Mean_Group1', 'Mean_Group2', 'Log2FC', 'FoldChange', 'T_Statistic', 'DF', 'P_Value', 'Adjusted_P_Value', 'Significant', 'Regulation'];
   const deCSV = (ci, swap) => toCSV([DE_HEAD, ...deRows(ci, swap)]);
   const deName = (ci, swap) => { const c = state.res.comps[ci]; return `DE_${safeName(swap ? c.g2 : c.g1)}_vs_${safeName(swap ? c.g1 : c.g2)}.csv`; };
 
@@ -1206,11 +1354,16 @@
       '',
       'Processing',
       '  Duplicated accessions collapsed by median; values <= 0 treated as missing; log2 transform.',
-      `  Batch correction: ${S.batch ? `parametric ComBat, group protected: ${S.protect}, original missing values kept missing: ${S.remask}` : 'none'}`,
-      '  PCA and clustering: per-protein median imputation, standardization (z-score), average linkage on Euclidean distance.',
+      `  Normalization: ${NORM_NAMES[S.norm]}`,
+      `  Imputation: ${imputeDetail(S)}` + (R.imputed ? ` (${R.nImputed} values imputed)` : ''),
+      ...(R.imputed ? [`  Proteins tested in a comparison only if measured in at least ${S.minRep} replicates of one of its two groups.`] : []),
+      `  Batch correction: ${S.batch ? `parametric ComBat, group protected: ${S.protect}` + (R.imputed ? ', run on imputed values' : `, original missing values kept missing: ${S.remask}`) : 'none'}`,
+      `  PCA and clustering: ${R.imputed ? 'imputed values' : 'per-protein median imputation'}, standardization (z-score), average linkage on Euclidean distance.`,
       '',
       'Statistics',
-      `  Welch's t-test on log2 values, minimum ${S.minPer} values per group; Benjamini-Hochberg FDR per comparison.`,
+      `  ${TEST_NAMES[S.test]} on log2 values, minimum ${S.minPer} values per group; ${PADJ_NAMES[S.padj]} correction per comparison.`,
+      ...(R.prior ? [`  Variance prior: d0 = ${R.prior.d0 === Infinity ? 'Infinity' : isNum(R.prior.d0) ? R.prior.d0.toFixed(3) : 'n/a'}, ` +
+        `s0^2 = ${isNum(R.prior.s02) ? R.prior.s02.toPrecision(4) : 'n/a'} (residual variance pooled over all groups)`] : []),
       `  Significance thresholds used in exported files: ${T.adj ? 'adjusted' : 'raw'} p < ${T.p}, |log2FC| >= ${T.fc}`,
       '',
       'Groups',
@@ -1221,8 +1374,13 @@
   function downloadItems() {
     const R = state.res;
     const items = [
-      { name: 'Log2_Abundance_Filtered.csv', title: 'Filtered log2 abundance matrix', desc: `${R.proteins.length.toLocaleString()} proteins × ${R.samples.length} samples, before any batch correction`, make: () => matrixCSV(R.raw) }
+      { name: 'Log2_Abundance_Filtered.csv', title: 'Filtered log2 abundance matrix', desc: `${R.proteins.length.toLocaleString()} proteins × ${R.samples.length} samples, as measured (before normalization, imputation or batch correction)`, make: () => matrixCSV(R.raw) }
     ];
+    if (R.normalized) items.push({ name: 'Log2_Abundance_Normalized.csv', title: 'Normalized log2 abundance matrix', desc: 'Median-centered, missing values left empty', make: () => matrixCSV(R.normalized) });
+    if (R.imputed) {
+      items.push({ name: 'Log2_Abundance_Imputed.csv', title: 'Imputed log2 abundance matrix', desc: `Missing values filled by ${IMPUTE_NAMES[R.S.impute]}, before any batch correction`, make: () => matrixCSV(R.imputed) });
+      items.push({ name: 'Imputation_Mask.csv', title: 'Imputation mask', desc: '1 where a value was imputed, 0 where it was measured', make: () => matrixCSV(R.measured.map(row => Array.from(row, v => (isNum(v) ? 0 : 1)))) });
+    }
     if (R.corrected) items.push({ name: 'ComBat_Corrected_Abundance.csv', title: 'Batch-corrected log2 abundance matrix', desc: 'ComBat output used for PCA, heatmaps and statistics', make: () => matrixCSV(R.corrected) });
     items.push({ name: 'All_Differential_Expression.csv', title: 'All comparisons combined', desc: 'Every pairwise test in one table; Significant uses the current thresholds', make: () => toCSV([DE_HEAD, ...R.comps.flatMap((_, ci) => deRows(ci, false))]) });
     R.comps.forEach((c, ci) => items.push({ name: deName(ci, false), title: `${c.g1} vs ${c.g2}`, desc: 'Differential abundance results', make: () => deCSV(ci, false) }));
@@ -1285,7 +1443,10 @@
     $('#sample-tbody').addEventListener('input', onSampleEdit);
     $('#sample-tbody').addEventListener('change', onSampleEdit);
 
-    ['#f-master', '#f-contam', '#f-highconf', '#f-minpep', '#f-minrep', '#b-protect', '#b-remask'].forEach(id => $(id).addEventListener('change', markStale));
+    ['#f-master', '#f-contam', '#f-highconf', '#f-minpep', '#f-minrep', '#b-protect', '#b-remask',
+      '#n-method', '#i-width', '#i-shift', '#i-seed', '#i-q', '#i-k', '#s-padj'].forEach(id => $(id).addEventListener('change', markStale));
+    ['#i-method', '#s-test'].forEach(id => $(id).addEventListener('change', () => { renderMethodHints(); markStale(); }));
+    renderMethodHints();
     $('#s-minper').addEventListener('change', () => { renderGroupSummary(); markStale(); });
     $('#b-enable').addEventListener('change', e => {
       $('#batch-fields').hidden = !e.target.checked;
